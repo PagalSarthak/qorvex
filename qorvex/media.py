@@ -20,6 +20,8 @@ import uuid
 
 from .engine import READ, Download, _safe, open_url
 
+log = logging.getLogger("qorvex.media")
+
 
 def _ffmpeg_path() -> str | None:
     """Bundled ffmpeg first (frozen builds / build_cache), then PATH, then env override."""
@@ -53,6 +55,34 @@ def _selector(quality: str) -> str:
     if str(quality).isdigit():
         return f"bv*[height<={quality}]+ba/b[height<={quality}]/b"
     return "bv*+ba/b"
+
+
+def normalize_media_url(url: str):
+    """Map odd YouTube page forms onto a plain watch URL.
+
+    Returns the fixed URL, or raises ValueError with a human reason for links
+    yt-dlp can never resolve (an embedded player shell has no video at all).
+    """
+    u = urllib.parse.urlsplit(str(url))
+    host = (u.hostname or "").lower().removeprefix("www.")
+    path = u.path or "/"
+    if host in ("youtube.com", "m.youtube.com", "youtube-nocookie.com"):
+        m = re.match(r"/embed/([\w-]{6,})", path)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+        m = re.match(r"/(?:shorts|live)/([\w-]{6,})", path)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+        if path.startswith("/embed") or path.startswith("/iframe"):
+            q = urllib.parse.parse_qs(u.query)
+            v = (q.get("v") or [""])[0]
+            if len(v) >= 6:
+                return f"https://www.youtube.com/watch?v={v}"
+            raise ValueError(
+                "this is an embedded player link without a video ID — "
+                "copy the link of the actual video page instead"
+            )
+    return url
 
 
 def _extract(page_url, net, quality, extra):
@@ -99,6 +129,17 @@ def _extract(page_url, net, quality, extra):
         ]
         if candidates:
             hls_best = max(candidates, key=lambda f: int(f.get("height") or 0))
+    elif quality == "audio":
+        # audio-only HLS playlists dodge SABR gating just like video ones
+        hls_best = next(
+            (
+                f for f in all_formats
+                if str(f.get("protocol") or "").startswith("m3u8")
+                and f.get("vcodec") in (None, "none")
+                and f.get("acodec") not in (None, "none")
+            ),
+            None,
+        )
 
     def _part(fmt, hls=False):
         return {
@@ -439,7 +480,9 @@ class MediaJob:
     def _merge(self):
         with self._lock:
             parts = list(self.parts)
-        if len(parts) > 1:
+        if len(parts) == 1 and self.quality == "audio":
+            self._to_mp3(parts[0])
+        elif len(parts) > 1:
             ffmpeg = _ffmpeg_path()
             if not ffmpeg:
                 # Keep both files and finish: the user still gets the media.
@@ -475,6 +518,40 @@ class MediaJob:
         elif parts:
             self.name = parts[0].name
         self.stage = "done"
+
+    def _to_mp3(self, part: Download):
+        """YouTube audio arrives as webm/opus; deliver MP3 like users expect."""
+        path = part.path
+        if not path:
+            self.stage, self.error = "error", "missing audio file"
+            self.finished = time.time()
+            return
+        if path.endswith((".mp3", ".m4a")):
+            self.name = os.path.basename(path)  # already mp3, or native AAC: keep it
+            return
+        ffmpeg = _ffmpeg_path()
+        if not ffmpeg:
+            self.name = part.name  # keep the webm rather than losing the file
+            return
+        self.stage = "merging"
+        output = _unique(os.path.join(self.dir, os.path.splitext(self.name)[0] + ".mp3"))
+        process = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", path,
+             "-vn", "-c:a", "libmp3lame", "-q:a", "0", output],
+            capture_output=True,
+            text=True,
+        )
+        if process.returncode:
+            log.warning("mp3 conversion failed: %s", process.stderr.strip()[-200:])
+            self.name = part.name  # keep the original rather than losing it
+            return
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        self.mgr.downloads.pop(part.id, None)
+        self.parts = []
+        self.name = os.path.basename(output)
         self.finished = time.time()
         self._release_parts()
 

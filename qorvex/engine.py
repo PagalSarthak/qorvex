@@ -466,6 +466,7 @@ class Download:
         self.discard_on_close = False
         self.stream_penalty = 0
         self.cooldown_until = 0.0
+        self._probe_403s = 0
         self.fatal, self.error = None, ""
         for state in self.ns.values():  # a resumed download gets a fresh chance per network
             state["down"] = False
@@ -536,9 +537,16 @@ class Download:
                     break
             if info or self.stop:
                 break
-            if not isinstance(last, RateLimited):
-                break
-            self._wait_cooldown()
+            if isinstance(last, RateLimited):
+                self._wait_cooldown()
+                continue
+            if "403" in str(last) and not isinstance(last, RateLimited) and self._probe_403s < 2:
+                # some servers (YouTube's SABR gating) 403-flip per request;
+                # give a direct URL a couple of seconds and try again
+                self._probe_403s += 1
+                time.sleep(1.5)
+                continue
+            break
         if not info:
             return self._fail(f"probe failed: {last}")
         if not self.net_urls:

@@ -149,6 +149,9 @@ class App:
         if not source.lower().startswith(("http://", "https://")):
             raise ValueError("only http(s) links are supported")
         if media:
+            from .media import normalize_media_url
+
+            url = normalize_media_url(url)  # embeds/shorts/live → watch URLs
             job = self.mgr.add_media(url, quality, directory)
             log.info("queued media %s (%s)", url, quality)
             return job

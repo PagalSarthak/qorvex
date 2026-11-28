@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Qorvex",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Send downloads and videos to Qorvex, which downloads over all your connections at once.",
   "permissions": [
     "downloads",
