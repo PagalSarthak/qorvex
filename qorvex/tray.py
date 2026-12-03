@@ -121,11 +121,16 @@ class TrayController:
                 rows = self.app.state()["downloads"]
             except Exception:
                 continue
+            notify = bool(self.app.settings.get("notify_complete", True))
             for row in rows:
                 did, status = row["id"], row["status"]
                 previous = self._known.get(did)
                 self._known[did] = status
-                if previous in (None, status) or did in STATUSES_DONE and previous in STATUSES_DONE:
+                if (
+                    not notify
+                    or previous in (None, status)
+                    or (status in STATUSES_DONE and previous in STATUSES_DONE)
+                ):
                     continue
                 if status == "done":
                     self.notify("Download complete", row.get("name") or row.get("url") or did)
@@ -147,7 +152,7 @@ class TrayController:
 
     def _on_pause_all(self, icon=None, item=None) -> None:
         for row in self.app.mgr.state()["downloads"]:
-            if row["status"] in ("queued", "active"):
+            if row["status"] in ("queued", "starting", "downloading"):
                 try:
                     self.app.mgr.action(row["id"], "pause")
                 except Exception:

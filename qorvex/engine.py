@@ -1178,12 +1178,28 @@ class Manager:
         ticks = 0
         while not self._closed.wait(0.3):
             ticks += 1
-            live = [d for d in self.downloads.values() if d.thread and d.thread.is_alive()]
+            try:
+                items = list(self.downloads.values())
+            except RuntimeError:
+                continue
+            live = [
+                d for d in items
+                if d.thread and d.thread.is_alive()
+                and getattr(d, "kind", "file") != "media"
+                and not (
+                    getattr(d, "kind", "file") == "torrent"
+                    and d.status not in ("starting", "downloading")
+                )
+            ]
             free = self.max_active - len(live)
-            for d in list(self.downloads.values()):
+            for d in items:
                 if free <= 0:
                     break
-                if d.status == "queued" and not (d.thread and d.thread.is_alive()):
+                if (
+                    getattr(d, "kind", "file") == "file"
+                    and d.status == "queued"
+                    and not (d.thread and d.thread.is_alive())
+                ):
                     d.start()
                     free -= 1
             if ticks % 10 == 0:
