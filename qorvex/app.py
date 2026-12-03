@@ -70,7 +70,8 @@ class App:
         self._quit = threading.Event()
         self.apply_settings([])
         self._start_watcher()
-        self.updates.start()
+        if self.settings.get("check_updates", True):
+            self.updates.start()
         try:
             autostart.sync()
         except Exception:  # noqa: BLE001 - autostart is best-effort
@@ -233,6 +234,10 @@ class App:
             self.watcher.stop()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            self.updates.stop()
+        except Exception:  # noqa: BLE001
+            pass
         self.mgr.close()
 
     def note_extension(self) -> None:
@@ -250,7 +255,8 @@ class App:
 
     def check_updates_now(self) -> dict | None:
         """Immediate check (UI button); the watcher caches the result."""
-        self.updates.check_now()
+        if self.settings.get("check_updates", True):
+            self.updates.check_now()
         return self.updates.state()
 
     def state(self) -> dict:
