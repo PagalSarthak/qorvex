@@ -338,6 +338,7 @@ def make_handler(app: App, port: int):
 
             if path == "/api/autostart":
                 enabled = bool(body.get("enabled"))
+                autostart.set_enabled(enabled)
                 app.settings.update({"autostart": enabled})
                 return self._json({"autostart": autostart.status()})
 

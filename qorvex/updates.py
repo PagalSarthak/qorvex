@@ -70,8 +70,10 @@ class UpdateWatcher(threading.Thread):
     def run(self):
         self._wake.wait(_FIRST_DELAY)
         while not self._stop.is_set():
+            self._wake.clear()
             self._check_once()
-            self._wake.wait(self.interval)
+            if not self._stop.is_set():
+                self._wake.wait(self.interval)
 
     def _check_once(self):
         result = latest_release()

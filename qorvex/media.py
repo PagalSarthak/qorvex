@@ -249,6 +249,9 @@ class HlsDownload(Download):
         url, base, playlist, last = self.url_for(net), None, None, None
         for _ in range(3):
             if self.stop or self.cancel:
+                if self.cancel:
+                    self.done = 0
+                    self.status = "cancelled"
                 return
             try:
                 playlist, base = self._read_url(net, url)
@@ -267,6 +270,11 @@ class HlsDownload(Download):
             if not best:
                 return self._fail("empty HLS playlist")
             url = urllib.parse.urljoin(base, best)
+        if self.stop or self.cancel:
+            if self.cancel:
+                self.done = 0
+                self.status = "cancelled"
+            return
         if not playlist or "#EXTINF" not in playlist:
             return self._fail(f"playlist fetch failed: {last}")
         if "#EXT-X-KEY" in playlist:
@@ -283,6 +291,7 @@ class HlsDownload(Download):
         ext = os.path.splitext(output)[1].lstrip(".") or "mp4"
         self.status = "downloading"
         self.size = None
+        self.done = 0
         self.temp_dir = os.path.join(self.dir, f".qorvex-hls-{self.id}")
         os.makedirs(self.temp_dir, exist_ok=True)
         saved = []
@@ -291,6 +300,9 @@ class HlsDownload(Download):
                 data = None
                 for attempt in range(6):
                     if self.stop or self.cancel:
+                        if self.cancel:
+                            self.done = 0
+                            self.status = "cancelled"
                         return
                     conn = None
                     try:
@@ -304,6 +316,9 @@ class HlsDownload(Download):
                         buffer = []
                         while True:
                             if self.stop or self.cancel:
+                                if self.cancel:
+                                    self.done = 0
+                                    self.status = "cancelled"
                                 return
                             chunk = r.read(READ)
                             if not chunk:
@@ -320,6 +335,11 @@ class HlsDownload(Download):
                                 conn.close()
                             except OSError:
                                 pass
+                if self.stop or self.cancel:
+                    if self.cancel:
+                        self.done = 0
+                        self.status = "cancelled"
+                    return
                 if data is None:
                     return self._fail(f"segment {index} failed: {last}")
                 out = os.path.join(self.temp_dir, f"{index:06d}.seg")
@@ -328,13 +348,17 @@ class HlsDownload(Download):
                 self._account(net, len(data))
                 saved.append(out)
             if self.cancel:
+                self.done = 0
                 self.status = "cancelled"
+                return
+            if self.stop:
                 return
             self._concat(saved, output, ext)
             self.path = output
             self.name = os.path.basename(output)
             self.size = os.path.getsize(output)
             self.done = self.size
+            self.finished = time.time()
             self.status = "done"
         finally:
             self._cleanup_temp()
@@ -362,6 +386,9 @@ class MediaJob:
         self.error = ""
         self.stage = "resolving"
         self.parts: list[Download] = []
+        self.output_path: str | None = None
+        self.output_size: int | None = None
+        self._final_nets: dict[str, int] = {}
         self.thread = threading.Thread(target=self._run, name=f"qorvex-media-{self.id}", daemon=True)
         self.cancelled = False
         self.added = time.time()
@@ -379,8 +406,10 @@ class MediaJob:
         if not parts:
             return "downloading"
         statuses = [p.status for p in parts]
-        if all(s in ("paused", "pausing") for s in statuses):
-            return "paused" if "paused" in statuses else "pausing"
+        if all(s in ("done", "paused", "pausing") for s in statuses) and any(
+            s in ("paused", "pausing") for s in statuses
+        ):
+            return "pausing" if "pausing" in statuses else "paused"
         # "done"/"error" are only reported once _wait has merged or cleaned up,
         # so the UI never shows a finished job with half-written files.
         return "downloading"
@@ -458,6 +487,10 @@ class MediaJob:
             with self._lock:
                 parts = list(self.parts)
             if self.cancelled or any(p.id not in self.mgr.downloads for p in parts):
+                for p in parts:
+                    if p.id in self.mgr.downloads:
+                        self.mgr.action(p.id, "cancel")
+                self._discard_parts()
                 self.stage = "cancelled"
                 self.finished = time.time()
                 return
@@ -465,27 +498,45 @@ class MediaJob:
             if all(s == "done" for s in statuses):
                 return self._merge()
             if any(s in ("error", "cancelled") for s in statuses):
+                for p in parts:
+                    if p.status not in ("error", "cancelled"):
+                        self.mgr.action(p.id, "cancel")
                 failed = next((p for p in parts if p.status == "error"), None)
                 self.error = (failed.error if failed and failed.error else "") or "download stopped"
                 self.stage = "error" if failed else "cancelled"
                 self.finished = time.time()
                 self._discard_parts()
                 return
-            if all(s in ("paused", "pausing") for s in statuses):
-                self.stage = "paused"
-                return
+            if all(s in ("done", "paused") for s in statuses) and any(s == "paused" for s in statuses):
+                with self._lock:
+                    if self.stage == "downloading":
+                        self.stage = "paused"
+                        return
             time.sleep(0.5)
+
+    def _save_final_nets(self, parts: list[Download]) -> None:
+        nets: dict[str, int] = {}
+        for part in parts:
+            for name, state in list(part.ns.items()):
+                nets[name] = nets.get(name, 0) + state["bytes"]
+        self._final_nets = nets
 
     # -- merge -------------------------------------------------------------
     def _merge(self):
         with self._lock:
             parts = list(self.parts)
+        self._save_final_nets(parts)
         if len(parts) == 1 and self.quality == "audio":
             self._to_mp3(parts[0])
+            if self.stage == "error":
+                return
         elif len(parts) > 1:
             ffmpeg = _ffmpeg_path()
             if not ffmpeg:
                 # Keep both files and finish: the user still gets the media.
+                self.output_path = parts[0].path
+                self.output_size = sum(p.size or p.done for p in parts)
+                self._release_parts()
                 self.stage = "done"
                 self.error = "ffmpeg not found: video and audio were saved as separate files"
                 self.finished = time.time()
@@ -495,6 +546,7 @@ class MediaJob:
             if not first or not second:
                 self.stage, self.error = "error", "missing part file"
                 self.finished = time.time()
+                self._discard_parts()
                 return
             container = "mp4" if first.endswith(".mp4") and second.endswith((".m4a", ".mp4")) else "mkv"
             output = _unique(os.path.join(self.dir, f"{self.name}.{container}"))
@@ -507,16 +559,29 @@ class MediaJob:
                 self.stage = "error"
                 self.error = "merge failed: " + process.stderr.strip()[-200:]
                 self.finished = time.time()
+                self._discard_parts()
                 return
             for part in parts:
                 try:
                     os.remove(part.path)
                 except OSError:
                     pass
-            self.parts = []
+            self._release_parts()
+            with self._lock:
+                self.parts = []
             self.name = os.path.basename(output)
+            self.output_path = output
+            try:
+                self.output_size = os.path.getsize(output)
+            except OSError:
+                self.output_size = sum(p.size or p.done for p in parts)
+            self.finished = time.time()
         elif parts:
             self.name = parts[0].name
+            self.output_path = parts[0].path
+            self.output_size = parts[0].size or parts[0].done
+            self.finished = time.time()
+            self._release_parts()
         self.stage = "done"
 
     def _to_mp3(self, part: Download):
@@ -525,13 +590,22 @@ class MediaJob:
         if not path:
             self.stage, self.error = "error", "missing audio file"
             self.finished = time.time()
+            self._release_parts()
             return
         if path.endswith((".mp3", ".m4a")):
             self.name = os.path.basename(path)  # already mp3, or native AAC: keep it
+            self.output_path = path
+            self.output_size = part.size or part.done
+            self.finished = time.time()
+            self._release_parts()
             return
         ffmpeg = _ffmpeg_path()
         if not ffmpeg:
             self.name = part.name  # keep the webm rather than losing the file
+            self.output_path = path
+            self.output_size = part.size or part.done
+            self.finished = time.time()
+            self._release_parts()
             return
         self.stage = "merging"
         output = _unique(os.path.join(self.dir, os.path.splitext(self.name)[0] + ".mp3"))
@@ -544,25 +618,38 @@ class MediaJob:
         if process.returncode:
             log.warning("mp3 conversion failed: %s", process.stderr.strip()[-200:])
             self.name = part.name  # keep the original rather than losing it
+            self.output_path = path
+            self.output_size = part.size or part.done
+            self.finished = time.time()
+            self._release_parts()
             return
         try:
             os.remove(path)
         except OSError:
             pass
-        self.mgr.downloads.pop(part.id, None)
-        self.parts = []
-        self.name = os.path.basename(output)
-        self.finished = time.time()
         self._release_parts()
+        with self._lock:
+            self.parts = []
+        self.name = os.path.basename(output)
+        self.output_path = output
+        try:
+            self.output_size = os.path.getsize(output)
+        except OSError:
+            self.output_size = part.size or part.done
+        self.finished = time.time()
 
     def _release_parts(self):
         """Drop hidden parts from the manager but keep their files."""
-        for part in self.parts:
+        with self._lock:
+            parts = list(self.parts)
+        for part in parts:
             self.mgr.downloads.pop(part.id, None)
 
     def _discard_parts(self):
-        for part in self.parts:
-            if part.path:
+        with self._lock:
+            parts = list(self.parts)
+        for part in parts:
+            if part.path and not (part.thread and part.thread.is_alive()):
                 try:
                     part._discard()
                 except Exception:  # noqa: BLE001
@@ -576,8 +663,15 @@ class MediaJob:
                 self.cancelled = True
                 return True
             if self.stage in ("downloading", "paused", "pausing"):
-                for part in self.parts:
+                self.cancelled = True
+                with self._lock:
+                    parts = list(self.parts)
+                for part in parts:
                     self.mgr.action(part.id, "cancel")
+                if self.stage == "paused":
+                    self._discard_parts()
+                    self.stage = "cancelled"
+                    self.finished = time.time()
                 return True
             return True
         if action == "remove":
@@ -587,21 +681,36 @@ class MediaJob:
             return True
         if action == "delete":
             if self.stage in ("done", "error", "cancelled") or self.status in ("cancelled", "error"):
-                for part in self.parts:
+                with self._lock:
+                    parts = list(self.parts)
+                for part in parts:
                     if part.path:
                         part._discard()
+                if self.output_path:
+                    try:
+                        os.remove(self.output_path)
+                    except OSError:
+                        pass
                 self._release_parts()
                 self.mgr.downloads.pop(self.id, None)
             return True
         if action in ("pause", "resume", "retry"):
-            for part in self.parts:
+            with self._lock:
+                parts = list(self.parts)
+            if action in ("resume", "retry"):
+                for part in parts:
+                    if part.status == "pausing" and part.thread is not None and part.thread.is_alive():
+                        part.thread.join(timeout=5)
+            for part in parts:
                 self.mgr.action(part.id, action)
-            if action in ("resume", "retry") and self.stage == "paused":
-                self.stage = "downloading"
-                self.thread = threading.Thread(
-                    target=self._wait, name=f"qorvex-media-{self.id}", daemon=True
-                )
-                self.thread.start()
+            if action in ("resume", "retry"):
+                with self._lock:
+                    if self.stage == "paused":
+                        self.stage = "downloading"
+                        self.thread = threading.Thread(
+                            target=self._wait, name=f"qorvex-media-{self.id}", daemon=True
+                        )
+                        self.thread.start()
             return True
         return False
 
@@ -609,18 +718,25 @@ class MediaJob:
     def snapshot(self) -> dict:
         with self._lock:
             parts = list(self.parts)
-        size = sum(p.size for p in parts) if parts and all(p.size for p in parts) else None
-        done = sum(min(p.done, p.size or p.done) for p in parts)
+        if parts:
+            size = sum(p.size for p in parts) if all(p.size for p in parts) else None
+            done = sum(min(p.done, p.size or p.done) for p in parts)
+        else:
+            size = self.output_size
+            done = self.output_size or 0
         status = self.status
         speed = sum(p.speed for p in parts) if status in ("downloading", "pausing") else 0
-        nets: dict[str, int] = {}
-        for part in parts:
-            for name, state in list(part.ns.items()):
-                nets[name] = nets.get(name, 0) + state["bytes"]
+        if parts:
+            nets: dict[str, int] = {}
+            for part in parts:
+                for name, state in list(part.ns.items()):
+                    nets[name] = nets.get(name, 0) + state["bytes"]
+        else:
+            nets = dict(self._final_nets)
         if status == "done" and size:
             done = size
         if self.stage == "done":
-            path = parts[0].path if parts else os.path.join(self.dir, self.name)
+            path = self.output_path or (parts[0].path if parts else os.path.join(self.dir, self.name))
         else:
             path = None
         return {
